@@ -58,6 +58,48 @@ function scanTls(b){let found=[],off=0,parts=[],total=0;
 const has=(p,f)=>String(p.details.Flags||'').split(' ').includes(f);
 const endpoint=(p,from)=>((from?p.src:p.dst).includes(':')?'['+(from?p.src:p.dst)+']':from?p.src:p.dst)+':'+p.details[from?'Source port':'Destination port'];
 function prefix(ps){let arr=[],length=0,next=null,first=null,gap=false;for(const p of ps){if(!p.payload?.length)continue;let seq=(p.details.SEQ+(has(p,'SYN')?1:0))>>>0;if(next===null){next=seq;first=p;}let delta=(seq-next)|0;if(delta>0){gap=true;break;}let skip=-delta;if(skip>=p.payload.length)continue;let chunk=p.payload.subarray(skip,skip+Math.min(p.payload.length-skip,131072-length));arr.push(chunk);length+=chunk.length;next=(next+chunk.length)>>>0;if(length>=131072)break;}let b=new Uint8Array(length),i=0;for(let a of arr){b.set(a,i);i+=a.length;}return{b,first,gap}}
+// Observation-only heuristics; these are not definitive diagnoses or Wireshark expert flags.
+function observeTcp(ps,duplicateWindowMs=1){
+ const states=new Map(),recent=new Map(),events=new Map(),counts={capture:0,retransmission:0,ack:0,overlapBytes:0};
+ const frameHash=b=>{let h=2166136261;for(let x of b)h=Math.imul(h^x,16777619);return (h>>>0).toString(16)+':'+b.length};
+ const equal=(a,b)=>a.length===b.length&&a.every((x,i)=>x===b[i]);
+ const deltaMs=(a,b)=>Number.isFinite(a?.time)&&Number.isFinite(b?.time)&&b.time>=a.time?(b.time-a.time)*1000:null;
+ for(const p of ps){
+  if(p.protocol!=='TCP')continue;
+  const src=endpoint(p,true),d=p.details,len=p.payload?.length||0,s=states.get(src)||{anchor:null,ranges:[],controls:new Map(),lastAck:null};states.set(src,s);
+  let kind='normal',reference=null,overlap=0,reason='',delay=null;
+  // Prefer exact captured-frame duplication within 1ms; even this could be a genuine repeat.
+  if(p.bytes?.length&&Number.isFinite(p.time)){
+   const k=src+'|'+frameHash(p.bytes),prev=recent.get(k),dt=deltaMs(prev,p);
+   if(prev&&dt!==null&&dt<=duplicateWindowMs&&p.orig===prev.orig&&equal(p.bytes,prev.bytes)){kind='capture';reference=prev.number;delay=dt;reason='同一の取得バイト列を短時間に再観測。キャプチャ重複または実際の反復の可能性。';}
+   recent.set(k,p);
+  }
+  // Use captured payload, not advertised length; signed offsets handle sequence wrap locally.
+  if(len>0){const seq=(d.SEQ+(has(p,'SYN')?1:0))>>>0;if(s.anchor===null)s.anchor=seq;
+   const start=(seq-s.anchor)|0,end=start+len;let i=0,r=s.ranges;
+   while(i<r.length&&r[i].end<=start)i++;
+   let j=i,cursor=start,additions=[];
+   while(j<r.length&&r[j].start<end){let n=Math.max(0,Math.min(end,r[j].end)-Math.max(start,r[j].start));if(n){overlap+=n;if(reference===null)reference=r[j].ref;}if(cursor<r[j].start)additions.push({start:cursor,end:Math.min(end,r[j].start),ref:p.number});cursor=Math.max(cursor,r[j].end);j++}
+   if(kind!=='capture'&&overlap){kind='retransmission';reason=overlap===len?'取得済みSEQ範囲と全て重複。再送または重複キャプチャ候補。':'取得済みSEQ範囲と一部重複。再送・再分割等の候補。';}
+   if(cursor<end)additions.push({start:cursor,end,ref:p.number});if(kind!=='capture'&&additions.length)r.splice(i,j-i,...r.slice(i,j).concat(additions).sort((a,b)=>a.start-b.start));
+  }
+  // Repeated SYN/FIN consumes sequence space even when no data is present.
+  if(has(p,'SYN')||has(p,'FIN')){const k=d.SEQ+':'+(has(p,'SYN')?'SYN':'FIN')+':'+(has(p,'ACK')?d.ACK:'-'),prev=s.controls.get(k);
+   if(kind==='normal'&&prev){kind='retransmission';reference=prev.number;delay=deltaMs(prev,p);reason='同一SEQの接続制御フラグを再観測。再送候補。';}
+   if(kind!=='capture')s.controls.set(k,p);
+  }
+  const pure=has(p,'ACK')&&!len&&['SYN','FIN','RST','PSH','URG'].every(x=>!has(p,x))&&d['Captured payload']==='0 bytes'&&p.capt===p.orig;
+  if(kind!=='capture'){
+   const prev=s.lastAck;
+   if(kind==='normal'&&pure&&prev&&d.ACK===prev.details.ACK&&d.SEQ===prev.details.SEQ&&d.Window===prev.details.Window){kind='ack';reference=prev.number;delay=deltaMs(prev,p);reason='同じSEQ・ACK・Windowを持つ連続したデータなしACK。重複ACK候補。';}
+   s.lastAck=pure?p:null;
+  }
+  if(kind!=='normal'){if(kind==='capture')counts.capture++;else if(kind==='retransmission'){counts.retransmission++;counts.overlapBytes+=overlap;}else counts.ack++;
+   events.set(p.number,{kind,reference,delay,overlap,reason});}
+ }
+ return {counts,events};
+}
+
 function flows(ps){
  let map=new Map(),out=[];
  for(const p of ps){if(p.protocol!=='TCP')continue;let src=endpoint(p,true),dst=endpoint(p,false),key=JSON.stringify([p.section??0,...[src,dst].sort()]),f=map.get(key);if(!f||(has(p,'SYN')&&!has(p,'ACK')&&(!f.syn||p.details.SEQ!==f.syn.details.SEQ||src!==f.client||f.closed))){f={client:src,server:dst,packets:[],syn:null,synAck:null,ack:null,closed:false};map.set(key,f);out.push(f)}f.packets.push(p);
@@ -67,10 +109,10 @@ function flows(ps){
   if(has(p,'FIN')||has(p,'RST'))f.closed=true;
  }
  const ms=(p,q)=>p?.time!=null&&q?.time!=null&&q.time>=p.time?(q.time-p.time)*1000:null;
- for(let f of out){const c=prefix(f.packets.filter(p=>endpoint(p,true)===f.client)),s=prefix(f.packets.filter(p=>endpoint(p,true)===f.server));f.hellos=[...scanTls(c.b),...scanTls(s.b)];f.rtt=ms(f.syn,f.synAck);f.tcpTime=ms(f.syn,f.ack);f.duration=ms(f.packets[0],f.packets.at(-1));f.helloTime=f.hellos.some(h=>h.type==='Client Hello')&&f.hellos.some(h=>h.type==='Server Hello')?ms(c.first,s.first):null;f.gap=c.gap||s.gap;f.first=f.packets[0].number}
+ for(let f of out){const c=prefix(f.packets.filter(p=>endpoint(p,true)===f.client)),s=prefix(f.packets.filter(p=>endpoint(p,true)===f.server));f.hellos=[...scanTls(c.b),...scanTls(s.b)];f.rtt=ms(f.syn,f.synAck);f.tcpTime=ms(f.syn,f.ack);f.duration=ms(f.packets[0],f.packets.at(-1));f.helloTime=f.hellos.some(h=>h.type==='Client Hello')&&f.hellos.some(h=>h.type==='Server Hello')?ms(c.first,s.first):null;f.gap=c.gap||s.gap;f.first=f.packets[0].number;f.observations=observeTcp(f.packets)}
  return out;
 }
 async function exchange(crypto=globalThis.crypto){const subtle=crypto?.subtle;if(!subtle)throw Error('Web Crypto APIが利用できません。HTTPSまたはlocalhostで開いてください。');const a=await subtle.generateKey({name:'X25519'},false,['deriveBits']),b=await subtle.generateKey({name:'X25519'},false,['deriveBits']);const A=new Uint8Array(await subtle.exportKey('raw',a.publicKey)),B=new Uint8Array(await subtle.exportKey('raw',b.publicKey));const secretA=new Uint8Array(await subtle.deriveBits({name:'X25519',public:b.publicKey},a.privateKey,256)),secretB=new Uint8Array(await subtle.deriveBits({name:'X25519',public:a.publicKey},b.privateKey,256));return{A,B,secretA,secretB}}
 async function aesDemo(message,secret,crypto=globalThis.crypto){const subtle=crypto?.subtle;if(!subtle)throw Error('Web Crypto APIが利用できません。');const material=await subtle.importKey('raw',secret,'HKDF',false,['deriveKey']);const salt=crypto.getRandomValues(new Uint8Array(48));const key=await subtle.deriveKey({name:'HKDF',hash:'SHA-384',salt,info:new TextEncoder().encode('jun-packet-lab demo AES-256-GCM')},material,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);const iv=crypto.getRandomValues(new Uint8Array(12)),encrypted=new Uint8Array(await subtle.encrypt({name:'AES-GCM',iv,tagLength:128},key,new TextEncoder().encode(message))),plain=new TextDecoder().decode(await subtle.decrypt({name:'AES-GCM',iv,tagLength:128},key,encrypted));const changed=encrypted.slice();changed[0]^=1;let rejected=false;try{await subtle.decrypt({name:'AES-GCM',iv,tagLength:128},key,changed)}catch{rejected=true}return{salt,iv,ciphertext:encrypted.slice(0,-16),tag:encrypted.slice(-16),plain,rejected}}
-root.PacketResearch={parseCapture,parseNg,helloBody,scanTls,flows,exchange,aesDemo,hex};if(typeof module!=='undefined')module.exports=root.PacketResearch;
+root.PacketResearch={parseCapture,parseNg,helloBody,scanTls,flows,observeTcp,exchange,aesDemo,hex};if(typeof module!=='undefined')module.exports=root.PacketResearch;
 })(globalThis);
