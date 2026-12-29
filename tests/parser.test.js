@@ -1,0 +1,10 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const {parsePcap,sample}=require('../dist/parser.js');
+test('reads three TCP frames',()=>assert.equal(parsePcap(sample()).packets.length,3));
+test('decodes SYN',()=>assert.equal(parsePcap(sample()).packets[0].details.Flags,'SYN'));
+test('SYN ACK sequence',()=>assert.equal(parsePcap(sample()).packets[1].details.ACK,1001));
+test('final ACK sequence',()=>assert.equal(parsePcap(sample()).packets[2].details.ACK,9001));
+test('source IPv4 address',()=>assert.equal(parsePcap(sample()).packets[0].src,'192.0.2.2'));
+test('rejects short global header',()=>assert.throws(()=>parsePcap(new ArrayBuffer(12))));
+test('rejects truncated frame',()=>assert.throws(()=>parsePcap(sample().slice(0,-1))));
